@@ -199,6 +199,18 @@ i2c! {
 #[allow(dead_code)]
 type I2cRegisterBlock = crate::pac::i2c1::RegisterBlock;
 
+/// End of an NBYTES data transfer: STOP, RESTART or reload (I2C_CR2 AUTOEND, RELOAD)
+#[derive(Clone, Copy, PartialEq)]
+enum Stop {
+    /// Automatic end mode (AUTOEND = 1): STOP after the last byte
+    Automatic,
+    /// Software end mode (AUTOEND = 0): SCL held low (TC) until a repeated START
+    RepeatStart,
+    /// NBYTES reload mode (RELOAD = 1): SCL held low (TCR) until an NBYTES reload for more
+    /// bytes in the same direction
+    Reload,
+}
+
 impl<I2C, SCLPIN, SDAPIN> I2c<I2C, SCLPIN, SDAPIN>
 where
     I2C: Deref<Target = I2cRegisterBlock>,
@@ -312,6 +324,128 @@ where
 
         let value = self.i2c.rxdr.read().bits() as u8;
         Ok(value)
+    }
+
+    /// Waits until the bus is free, then clears the stop detection flag (STOPF) of the
+    /// previous transfer.
+    fn wait_for_bus_free(&self) {
+        while self.i2c.isr.read().busy().bit_is_set() {}
+        self.i2c.icr.write(|w| w.stopcf().set_bit());
+    }
+
+    /// Sends a START (or repeated START) and the address, with NBYTES and the end mode of
+    /// the following transfer.
+    fn start(&self, addr: u8, read: bool, nbytes: u8, stop: Stop) {
+        self.i2c.cr2.modify(|_, w| {
+            w.sadd()
+                .bits(u16::from(addr) << 1)
+                .rd_wrn()
+                .bit(read)
+                .nbytes()
+                .bits(nbytes)
+                .reload()
+                .bit(stop == Stop::Reload)
+                .autoend()
+                .bit(stop == Stop::Automatic)
+                .start()
+                .set_bit()
+        });
+    }
+
+    /// Reloads NBYTES and the end mode for more bytes in the same direction, after a
+    /// transfer in reload mode.
+    fn reload(&self, nbytes: u8, stop: Stop) {
+        self.i2c.cr2.modify(|_, w| {
+            w.nbytes()
+                .bits(nbytes)
+                .reload()
+                .bit(stop == Stop::Reload)
+                .autoend()
+                .bit(stop == Stop::Automatic)
+        });
+    }
+
+    /// Waits for the end of an NBYTES transfer: stop detection (STOPF) in automatic end
+    /// mode, transfer complete (TC) in software end mode, transfer complete reload (TCR) in
+    /// reload mode.
+    fn wait_for_transfer_end(&self, stop: Stop) -> Result<(), Error> {
+        loop {
+            let isr = self.i2c.isr.read();
+            self.check_and_clear_error_flags(&isr)?;
+            if isr.stopf().bit_is_set() {
+                self.i2c.icr.write(|w| w.stopcf().set_bit());
+                // STOP expected only in automatic end mode
+                return if stop == Stop::Automatic {
+                    Ok(())
+                } else {
+                    Err(Error::BUS)
+                };
+            }
+            let done = match stop {
+                Stop::Automatic => false,
+                Stop::RepeatStart => isr.tc().bit_is_set(),
+                Stop::Reload => isr.tcr().bit_is_set(),
+            };
+            if done {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Sends one run of operations of the same type: a START (or repeated START) and the
+    /// address, the bytes of all operations as NBYTES data transfers joined in NBYTES reload
+    /// mode, and `run_end` after the last byte.
+    fn send_run(
+        &mut self,
+        addr: u8,
+        run: &mut [embedded_hal_1::i2c::Operation<'_>],
+        run_end: Stop,
+    ) -> Result<(), Error> {
+        use embedded_hal_1::i2c::Operation;
+
+        let read = is_read_operation(&run[0]);
+        let mut remaining: usize = run.iter().map(operation_len).sum();
+        let mut nbytes = transfer_len(read, remaining);
+        self.start(addr, read, nbytes, transfer_end(nbytes, remaining, run_end));
+
+        for operation in run.iter_mut() {
+            for i in 0..operation_len(operation) {
+                if nbytes == 0 {
+                    self.wait_for_transfer_end(Stop::Reload)?;
+                    nbytes = transfer_len(read, remaining);
+                    self.reload(nbytes, transfer_end(nbytes, remaining, run_end));
+                }
+                match operation {
+                    Operation::Read(buffer) => buffer[i] = self.recv_byte()?,
+                    Operation::Write(bytes) => self.send_byte(bytes[i])?,
+                }
+                nbytes -= 1;
+                remaining -= 1;
+            }
+        }
+        self.wait_for_transfer_end(run_end)
+    }
+
+    /// Sends `operations` to `addr`: one run per group of consecutive operations of the same
+    /// type, with a repeated START between runs and a STOP after the last one.
+    fn send_operations(
+        &mut self,
+        addr: u8,
+        operations: &mut [embedded_hal_1::i2c::Operation<'_>],
+    ) -> Result<(), Error> {
+        let mut runs = operations
+            .chunk_by_mut(|a, b| is_read_operation(a) == is_read_operation(b))
+            .peekable();
+
+        while let Some(run) = runs.next() {
+            let run_end = if runs.peek().is_none() {
+                Stop::Automatic
+            } else {
+                Stop::RepeatStart
+            };
+            self.send_run(addr, run, run_end)?;
+        }
+        Ok(())
     }
 }
 
@@ -454,5 +588,79 @@ where
         self.check_and_clear_error_flags(&self.i2c.isr.read())?;
 
         Ok(())
+    }
+}
+
+impl embedded_hal_1::i2c::Error for Error {
+    fn kind(&self) -> embedded_hal_1::i2c::ErrorKind {
+        use embedded_hal_1::i2c::{ErrorKind, NoAcknowledgeSource};
+        match self {
+            Error::OVERRUN => ErrorKind::Overrun,
+            Error::NACK => ErrorKind::NoAcknowledge(NoAcknowledgeSource::Unknown),
+            Error::BUS => ErrorKind::Bus,
+        }
+    }
+}
+
+impl<I2C, SCLPIN, SDAPIN> embedded_hal_1::i2c::ErrorType for I2c<I2C, SCLPIN, SDAPIN>
+where
+    I2C: Deref<Target = I2cRegisterBlock>,
+{
+    type Error = Error;
+}
+
+impl<I2C, SCLPIN, SDAPIN> embedded_hal_1::i2c::I2c<embedded_hal_1::i2c::SevenBitAddress>
+    for I2c<I2C, SCLPIN, SDAPIN>
+where
+    I2C: Deref<Target = I2cRegisterBlock>,
+{
+    fn transaction(
+        &mut self,
+        addr: u8,
+        operations: &mut [embedded_hal_1::i2c::Operation<'_>],
+    ) -> Result<(), Self::Error> {
+        self.wait_for_bus_free();
+        let result = self.send_operations(addr, operations);
+        if let Err(Error::NACK) = result {
+            // Wait for the automatic STOP after a NACK
+            self.wait_for_bus_free();
+        }
+        if result.is_err() {
+            // RELOAD cleared for the other transfer functions, which keep it
+            self.i2c.cr2.modify(|_, w| w.reload().clear_bit());
+        }
+        result
+    }
+}
+
+/// Length of the next NBYTES data transfer, with `remaining` bytes left in the run
+fn transfer_len(read: bool, remaining: usize) -> u8 {
+    match remaining {
+        0..=255 => remaining as u8,
+        // Erratum ES0223 2.11.9: reception in NBYTES reload mode only with NBYTES = 1
+        _ if read => 1,
+        _ => 255,
+    }
+}
+
+/// End of an NBYTES data transfer of `nbytes`, with `remaining` bytes left in the run
+fn transfer_end(nbytes: u8, remaining: usize, run_end: Stop) -> Stop {
+    if usize::from(nbytes) < remaining {
+        Stop::Reload
+    } else {
+        run_end
+    }
+}
+
+fn is_read_operation(operation: &embedded_hal_1::i2c::Operation<'_>) -> bool {
+    matches!(operation, embedded_hal_1::i2c::Operation::Read(_))
+}
+
+fn operation_len(operation: &embedded_hal_1::i2c::Operation<'_>) -> usize {
+    use embedded_hal_1::i2c::Operation;
+
+    match operation {
+        Operation::Read(buffer) => buffer.len(),
+        Operation::Write(bytes) => bytes.len(),
     }
 }

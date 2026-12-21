@@ -5,7 +5,7 @@ use embedded_hal::blocking::i2c::{Read, Write, WriteRead};
 use crate::{
     gpio::*,
     rcc::Rcc,
-    time::{KiloHertz, U32Ext},
+    time::{Hertz, KiloHertz, U32Ext},
 };
 
 /// I2C abstraction
@@ -218,6 +218,8 @@ where
     fn i2c_init(self, speed: KiloHertz) -> Self {
         use core::cmp;
 
+        assert!(speed >= 8_u32.khz() && speed <= 400_u32.khz());
+
         // Make sure the I2C unit is disabled so we can configure it
         self.i2c.cr1.modify(|_, w| w.pe().clear_bit());
 
@@ -234,13 +236,13 @@ where
         // Normal I2C speeds use a different scaling than fast mode below
         if speed <= 100_u32.khz() {
             presc = 1;
-            scll = cmp::max((((FREQ >> presc) >> 1) / speed.0) - 1, 255) as u8;
+            scll = cmp::min((((FREQ >> presc) >> 1) / Hertz::from(speed).0) - 1, 255) as u8;
             sclh = scll - 4;
             sdadel = 2;
             scldel = 4;
         } else {
             presc = 0;
-            scll = cmp::max((((FREQ >> presc) >> 1) / speed.0) - 1, 255) as u8;
+            scll = cmp::min((((FREQ >> presc) >> 1) / Hertz::from(speed).0) - 1, 255) as u8;
             sclh = scll - 6;
             sdadel = 1;
             scldel = 3;

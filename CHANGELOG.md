@@ -37,6 +37,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 - `mismatched_lifetime_syntaxes` Warnings in flash.rs (`FlashExt::unlocked` returns `UnlockedFlash<'_>`)
 - Fixed incorrect OSPEEDR assignment for high-speed push-pull output
 - Fixed some warnings #177
+- Fixed I2C bus speed (speed divided in kHz instead of Hz)
 
 ## [v0.18.0] - 2021-11-14
 
